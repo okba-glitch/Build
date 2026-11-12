@@ -1,0 +1,82 @@
+name: Build Suna (Play Store AAB + APK)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Unpack project
+        run: unzip -q app.zip -d project
+
+      - name: Install dependencies
+        working-directory: project
+        run: bun install --no-frozen-lockfile
+
+      - name: Prepare the signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ks" "$RUNNER_TEMP/newkey"
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/ks/suna.jks"
+            PASS="$KS_PASS"
+            echo "Using the saved signing key."
+          else
+            PASS=$(openssl rand -hex 12)
+            keytool -genkeypair -keystore "$RUNNER_TEMP/ks/suna.jks" -alias suna \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$PASS" -dname "CN=Suna, O=OkbaDev, C=DZ"
+            cp "$RUNNER_TEMP/ks/suna.jks" "$RUNNER_TEMP/newkey/suna.jks"
+            base64 -w0 "$RUNNER_TEMP/ks/suna.jks" > "$RUNNER_TEMP/newkey/KEYSTORE_BASE64.txt"
+            echo "$PASS" > "$RUNNER_TEMP/newkey/KEYSTORE_PASSWORD.txt"
+            echo "NEW_KEY=1" >> "$GITHUB_ENV"
+            echo "A NEW signing key was created. Save it as secrets (see the artifact)."
+          fi
+          echo "::add-mask::$PASS"
+          echo "SUNA_KEYSTORE_PATH=$RUNNER_TEMP/ks/suna.jks" >> "$GITHUB_ENV"
+          echo "SUNA_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          echo "KEY_DIR=$RUNNER_TEMP/newkey" >> "$GITHUB_ENV"
+
+      - name: Generate the Android project
+        working-directory: project
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Build AAB and APK
+        working-directory: project/android
+        run: ./gradlew bundleRelease assembleRelease --no-daemon
+
+      - name: Upload AAB (for Google Play)
+        uses: actions/upload-artifact@v4
+        with:
+          name: suna-aab
+          path: project/android/app/build/outputs/bundle/release/*.aab
+
+      - name: Upload APK (for testing)
+        uses: actions/upload-artifact@v4
+        with:
+          name: suna-apk
+          path: project/android/app/build/outputs/apk/release/*.apk
+
+      - name: Upload the NEW signing key (first run only)
+        if: env.NEW_KEY == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SUNA-SIGNING-KEY-SAVE-ME
+          path: ${{ env.KEY_DIR }}
